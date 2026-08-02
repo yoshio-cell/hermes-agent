@@ -1540,12 +1540,215 @@ def _xai_auth_store(access_token: str, refresh_token: str) -> dict:
     }
 
 
+def test_manual_xai_terminal_refresh_does_not_nuke_device_code(tmp_path, monkeypatch):
+    """Stale manual:xai_pkce invalid_grant must not quarantine SuperGrok device_code.
+
+    Live incident: fill_first selected an expired manual secondary account;
+    terminal refresh quarantine wiped the healthy providers.xai-oauth
+    device_code entry and left the manual row STATUS_OK, so Telegram kept
+    reporting false personal-team-blocked:spending-limit 402s until restart.
+    """
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    now = int(time.time())
+    good_at = _jwt_with_claims(
+        {
+            "sub": "good-super-user",
+            "principal_id": "good-super-user",
+            "exp": now + 7200,
+            "iat": now,
+        }
+    )
+    bad_at = _jwt_with_claims(
+        {
+            "sub": "bad-secondary",
+            "principal_id": "bad-secondary",
+            "exp": now - 3600,  # expired → forces refresh on select
+            "iat": now - 7200,
+        }
+    )
+    store = _xai_auth_store(good_at, "rt-good-singleton")
+    store["credential_pool"] = {
+        "xai-oauth": [
+            {
+                "id": "manual-dead",
+                "label": "xai-oauth-oauth-1",
+                "auth_type": "oauth",
+                "priority": 0,
+                "source": "manual:xai_pkce",
+                "access_token": bad_at,
+                "refresh_token": "rt-manual-dead",
+            },
+            {
+                "id": "device-good",
+                "label": "device_code",
+                "auth_type": "oauth",
+                "priority": 1,
+                "source": "device_code",
+                "access_token": good_at,
+                "refresh_token": "rt-good-singleton",
+            },
+        ]
+    }
+    _write_auth_store(tmp_path, store)
+
+    from hermes_cli.auth import AuthError
+
+    def _boom(access_token, refresh_token, **kwargs):
+        raise AuthError(
+            'xAI token refresh failed. Response: {"error":"invalid_grant"}',
+            provider="xai-oauth",
+            code="xai_refresh_failed",
+            relogin_required=True,
+        )
+
+    monkeypatch.setattr("hermes_cli.auth.refresh_xai_oauth_pure", _boom)
+
+    from agent.credential_pool import STATUS_DEAD, load_pool
+
+    pool = load_pool("xai-oauth")
+    selected = pool.select()
+
+    # Healthy SuperGrok singleton must remain selectable.
+    assert selected is not None
+    assert selected.source == "device_code"
+    assert selected.id == "device-good"
+    assert selected.access_token == good_at
+
+    # Manual entry is permanently benched — not left STATUS_OK.
+    manual = next(e for e in pool.entries() if e.id == "manual-dead")
+    assert manual.last_status == STATUS_DEAD
+    assert manual.last_error_reason == "invalid_grant"
+
+    # providers.xai-oauth singleton tokens must NOT be cleared.
+    auth_payload = json.loads((tmp_path / "hermes" / "auth.json").read_text())
+    tokens = auth_payload["providers"]["xai-oauth"]["tokens"]
+    assert tokens["access_token"] == good_at
+    assert tokens["refresh_token"] == "rt-good-singleton"
+    # device_code pool row still present on disk
+    disk_ids = {e["id"] for e in auth_payload["credential_pool"]["xai-oauth"]}
+    assert "device-good" in disk_ids
+    assert "manual-dead" in disk_ids
 
 
+def test_xai_pool_prefers_device_code_over_manual_priority(tmp_path, monkeypatch):
+    """device_code singleton outranks earlier manual:xai_pkce rows under fill_first."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    now = int(time.time())
+    good_at = _jwt_with_claims(
+        {"sub": "good-user", "exp": now + 7200, "iat": now}
+    )
+    manual_at = _jwt_with_claims(
+        {"sub": "manual-user", "exp": now + 7200, "iat": now}
+    )
+    store = _xai_auth_store(good_at, "rt-good")
+    store["credential_pool"] = {
+        "xai-oauth": [
+            {
+                "id": "manual-first",
+                "label": "xai-oauth-oauth-1",
+                "auth_type": "oauth",
+                "priority": 0,
+                "source": "manual:xai_pkce",
+                "access_token": manual_at,
+                "refresh_token": "rt-manual",
+            },
+            {
+                "id": "device-second",
+                "label": "device_code",
+                "auth_type": "oauth",
+                "priority": 1,
+                "source": "device_code",
+                "access_token": good_at,
+                "refresh_token": "rt-good",
+            },
+        ]
+    }
+    _write_auth_store(tmp_path, store)
+
+    from agent.credential_pool import load_pool
+
+    pool = load_pool("xai-oauth")
+    selected = pool.select()
+    assert selected is not None
+    assert selected.source == "device_code"
+    assert selected.id == "device-second"
+
+    # Priorities normalized on disk too.
+    auth_payload = json.loads((tmp_path / "hermes" / "auth.json").read_text())
+    by_id = {e["id"]: e for e in auth_payload["credential_pool"]["xai-oauth"]}
+    assert by_id["device-second"]["priority"] < by_id["manual-first"]["priority"]
 
 
+def test_xai_402_exhausts_same_principal_siblings(tmp_path, monkeypatch):
+    """Two manual rows for the same JWT sub must both exhaust on one 402."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    now = int(time.time())
+    # Distinct JWTs, same principal — mirrors oauth-1/oauth-2 live shape.
+    tok_a = _jwt_with_claims(
+        {"sub": "same-user", "principal_id": "same-user", "exp": now + 7200, "jti": "a"}
+    )
+    tok_b = _jwt_with_claims(
+        {"sub": "same-user", "principal_id": "same-user", "exp": now + 7200, "jti": "b"}
+    )
+    good_at = _jwt_with_claims(
+        {"sub": "other-user", "principal_id": "other-user", "exp": now + 7200}
+    )
+    store = _xai_auth_store(good_at, "rt-good")
+    store["credential_pool"] = {
+        "xai-oauth": [
+            {
+                "id": "twin-a",
+                "label": "oauth-1",
+                "auth_type": "oauth",
+                "priority": 1,
+                "source": "manual:xai_pkce",
+                "access_token": tok_a,
+                "refresh_token": "rt-a",
+            },
+            {
+                "id": "twin-b",
+                "label": "oauth-2",
+                "auth_type": "oauth",
+                "priority": 2,
+                "source": "manual:xai_pkce",
+                "access_token": tok_b,
+                "refresh_token": "rt-b",
+            },
+            {
+                "id": "device-good",
+                "label": "device_code",
+                "auth_type": "oauth",
+                "priority": 0,
+                "source": "device_code",
+                "access_token": good_at,
+                "refresh_token": "rt-good",
+            },
+        ]
+    }
+    _write_auth_store(tmp_path, store)
 
+    from agent.credential_pool import STATUS_EXHAUSTED, load_pool
 
+    pool = load_pool("xai-oauth")
+    # Prefer device_code first due to normalize; force-select twin path via mark.
+    twin = next(e for e in pool.entries() if e.id == "twin-a")
+    pool._current_id = twin.id
+    next_entry = pool.mark_exhausted_and_rotate(
+        status_code=402,
+        credential_id="twin-a",
+        error_context={
+            "reason": "personal-team-blocked:spending-limit",
+            "message": "You have run out of credits",
+        },
+    )
+
+    assert next_entry is not None
+    assert next_entry.source == "device_code"
+
+    by_id = {e.id: e for e in pool.entries()}
+    assert by_id["twin-a"].last_status == STATUS_EXHAUSTED
+    assert by_id["twin-b"].last_status == STATUS_EXHAUSTED
+    assert by_id["device-good"].last_status not in {STATUS_EXHAUSTED, "dead"}
 
 
 # ---------------------------------------------------------------------------

@@ -289,6 +289,25 @@ def _is_manual_source(source: str) -> bool:
     return normalized == SOURCE_MANUAL or normalized.startswith(f"{SOURCE_MANUAL}:")
 
 
+def _oauth_principal_key(access_token: Optional[str]) -> Optional[str]:
+    """Stable principal identity from an OAuth access JWT (sub or principal_id).
+
+    Used to treat multiple pool rows for the same upstream account as siblings
+    under billing/auth failures — different access tokens still share one
+    spending limit / team entitlement.
+    """
+    if not isinstance(access_token, str) or not access_token.strip():
+        return None
+    claims = _decode_jwt_claims(access_token) or {}
+    if not isinstance(claims, dict):
+        return None
+    for key in ("principal_id", "sub"):
+        value = claims.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
 def _exhausted_ttl(error_code: Optional[int]) -> int:
     """Return cooldown seconds based on the HTTP status that caused exhaustion."""
     if error_code == 401:
@@ -1355,11 +1374,41 @@ class CredentialPool:
                     self._replace_entry(synced, updated)
                     self._persist()
                     return updated
-                # Terminal error: auth.json has no newer tokens — the stored
-                # refresh_token is dead.  Clear it from auth.json so the next
-                # session does not re-seed the same revoked credentials, and
-                # remove all singleton-seeded xAI entries from the in-memory
-                # pool. Mirrors the Nous quarantine path above.
+                # Terminal refresh failure on a MANUAL (or otherwise
+                # non-singleton) entry must NOT quarantine the providers[]
+                # singleton / wipe device_code from the pool.  That was a
+                # live production bug: stale manual:xai_pkce accounts hit
+                # invalid_grant, the quarantine path removed the healthy
+                # SuperGrok device_code entry, and the dead manual stayed
+                # STATUS_OK so fill_first kept selecting it — surfacing as
+                # false "credits exhausted" 402s until gateway restart.
+                if (
+                    auth_mod._is_terminal_xai_oauth_refresh_error(exc)
+                    and entry.source != "device_code"
+                ):
+                    _label = entry.label or entry.id[:8]
+                    logger.warning(
+                        "credential pool: terminal xAI OAuth refresh failure on "
+                        "non-singleton entry %s (source=%s) — marking DEAD, "
+                        "leaving device_code singleton intact",
+                        _label,
+                        entry.source,
+                    )
+                    self._mark_exhausted(
+                        entry,
+                        401,
+                        {
+                            "reason": "invalid_grant",
+                            "message": str(exc),
+                        },
+                    )
+                    return None
+                # Terminal error on the singleton-seeded entry: auth.json has
+                # no newer tokens — the stored refresh_token is dead.  Clear
+                # it from auth.json so the next session does not re-seed the
+                # same revoked credentials, and remove all singleton-seeded
+                # xAI entries from the in-memory pool. Mirrors the Nous
+                # quarantine path above.
                 if auth_mod._is_terminal_xai_oauth_refresh_error(exc):
                     logger.debug(
                         "xAI OAuth refresh token is terminally invalid; clearing local token state"
@@ -1932,6 +1981,32 @@ class CredentialPool:
                         siblings_marked = True
                 if siblings_marked:
                     self._persist()
+            # xAI OAuth: multiple manual pool rows can hold different access
+            # tokens for the SAME upstream principal/team. runtime_api_key
+            # differs per JWT so the key-sibling path above misses them, and
+            # fill_first keeps serving the twin after a 402 until every clone
+            # is exhausted one-by-one (or worse, after a bad terminal-refresh
+            # path has already removed device_code). Mirror the key-sibling
+            # behavior using JWT sub/principal_id for xAI billing failures.
+            if (
+                self.provider == "xai-oauth"
+                and status_code == 402
+            ):
+                failed_principal = _oauth_principal_key(entry.access_token)
+                if failed_principal:
+                    siblings_marked = False
+                    for sibling in list(self._entries):
+                        if sibling.id == entry.id:
+                            continue
+                        if sibling.last_status in {STATUS_EXHAUSTED, STATUS_DEAD}:
+                            continue
+                        if _oauth_principal_key(sibling.access_token) == failed_principal:
+                            self._mark_exhausted(
+                                sibling, status_code, error_context, persist=False
+                            )
+                            siblings_marked = True
+                    if siblings_marked:
+                        self._persist()
             # Re-read the updated entry to log the correct terminal state.
             updated_entry = next(
                 (e for e in self._entries if e.id == entry.id), entry,
@@ -2173,37 +2248,62 @@ def _upsert_entry(entries: List[PooledCredential], provider: str, source: str, p
 
 
 def _normalize_pool_priorities(provider: str, entries: List[PooledCredential]) -> bool:
-    if provider != "anthropic":
-        return False
+    if provider == "anthropic":
+        source_rank = {
+            "env:ANTHROPIC_TOKEN": 0,
+            "env:CLAUDE_CODE_OAUTH_TOKEN": 1,
+            "hermes_pkce": 2,
+            "claude_code": 3,
+            "env:ANTHROPIC_API_KEY": 4,
+        }
+        manual_entries = sorted(
+            (entry for entry in entries if _is_manual_source(entry.source)),
+            key=lambda entry: entry.priority,
+        )
+        seeded_entries = sorted(
+            (entry for entry in entries if not _is_manual_source(entry.source)),
+            key=lambda entry: (
+                source_rank.get(entry.source, len(source_rank)),
+                entry.priority,
+                entry.label,
+            ),
+        )
 
-    source_rank = {
-        "env:ANTHROPIC_TOKEN": 0,
-        "env:CLAUDE_CODE_OAUTH_TOKEN": 1,
-        "hermes_pkce": 2,
-        "claude_code": 3,
-        "env:ANTHROPIC_API_KEY": 4,
-    }
-    manual_entries = sorted(
-        (entry for entry in entries if _is_manual_source(entry.source)),
-        key=lambda entry: entry.priority,
-    )
-    seeded_entries = sorted(
-        (entry for entry in entries if not _is_manual_source(entry.source)),
-        key=lambda entry: (
-            source_rank.get(entry.source, len(source_rank)),
-            entry.priority,
-            entry.label,
-        ),
-    )
+        ordered = [*manual_entries, *seeded_entries]
+        id_to_idx = {entry.id: idx for idx, entry in enumerate(entries)}
+        changed = False
+        for new_priority, entry in enumerate(ordered):
+            if entry.priority != new_priority:
+                entries[id_to_idx[entry.id]] = replace(entry, priority=new_priority)
+                changed = True
+        return changed
 
-    ordered = [*manual_entries, *seeded_entries]
-    id_to_idx = {entry.id: idx for idx, entry in enumerate(entries)}
-    changed = False
-    for new_priority, entry in enumerate(ordered):
-        if entry.priority != new_priority:
-            entries[id_to_idx[entry.id]] = replace(entry, priority=new_priority)
-            changed = True
-    return changed
+    if provider == "xai-oauth":
+        # The providers.xai-oauth singleton (source=device_code) is the account
+        # the user logged into via `hermes model` / device-code OAuth — typically
+        # their SuperGrok session. Manual `hermes auth add xai-oauth` entries are
+        # secondary accounts. Without reordering, manuals added earlier keep
+        # priority 0 and permanently outrank device_code under fill_first, so a
+        # dead secondary account shadows the healthy primary (live Telegram
+        # false-402 incident). Prefer the singleton first; keep relative order
+        # among remaining entries.
+        if not any(entry.source == "device_code" for entry in entries):
+            return False
+        device_entries = [entry for entry in entries if entry.source == "device_code"]
+        other_entries = sorted(
+            (entry for entry in entries if entry.source != "device_code"),
+            key=lambda entry: (entry.priority, entry.label or "", entry.id),
+        )
+        ordered = [*device_entries, *other_entries]
+        id_to_idx = {entry.id: idx for idx, entry in enumerate(entries)}
+        changed = False
+        for new_priority, entry in enumerate(ordered):
+            if entry.priority != new_priority:
+                entries[id_to_idx[entry.id]] = replace(entry, priority=new_priority)
+                changed = True
+        return changed
+
+    return False
 
 
 def _seed_from_singletons(provider: str, entries: List[PooledCredential]) -> Tuple[bool, Set[str]]:
